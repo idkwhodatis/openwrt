@@ -1,0 +1,184 @@
+From: OpenWrt local fix <openwrt@local>
+Date: Tue, 24 Nov 2026 23:37:00 -0500
+Subject: [PATCH] AP MLD: fix non-MLO cross-link roam prune and VLAN bind
+
+When a non-MLO STA moves between bands on the same AP MLD (for example,
+5 GHz <-> 2.4 GHz), all partner BSSes share the same ap-mldX netdev in the
+driver. Three hostapd MLD paths mishandle that stale partner entry:
+
+1. ap_sta_bind_vlan() iterates all ML partner BSSes even when the STA is not
+   an MLD STA, calling NL80211_CMD_SET_STATION + NL80211_ATTR_STA_VLAN with
+   the partner link ID, which fails with -EINVAL (-22).
+2. hostapd_prune_associations() calls ap_sta_disassociate() on the partner
+   BSS sharing the same ap-mldX netdev, stripping AUTHORIZED and scheduling
+   driver STA removal for the active connection.
+3. clear_wpa_sm_for_each_partner_link() unconditionally overwrites partner
+   sta->wpa_sm with NULL without checking that it still points to psta->wpa_sm.
+
+Fix all three so non-MLO cross-link roams clean up the old link's hostapd
+state without touching the kernel STA or newer association state.
+
+---
+--- a/src/ap/sta_info.c	2026-11-24 23:38:44.204394737 -0500
++++ b/src/ap/sta_info.c	2026-11-24 23:38:44.251244061 -0500
+@@ -329,7 +329,20 @@ void set_wpa_sm_for_each_partner_link(st
+ void clear_wpa_sm_for_each_partner_link(struct hostapd_data *hapd,
+ 					struct sta_info *psta)
+ {
+-	set_wpa_sm_for_each_partner_link(hapd, psta, NULL);
++	struct sta_info *lsta;
++	struct hostapd_data *lhapd;
++
++	if (!ap_sta_is_mld(hapd, psta) || !psta->wpa_sm)
++		return;
++
++	for_each_mld_link(lhapd, hapd) {
++		if (lhapd == hapd)
++			continue;
++
++		lsta = ap_get_sta(lhapd, psta->addr);
++		if (lsta && lsta->wpa_sm == psta->wpa_sm)
++			lsta->wpa_sm = NULL;
++	}
+ }
+ 
+ 
+@@ -409,7 +422,8 @@ void ap_sta_clear_sae_pt(struct sta_info
+ }
+ 
+ 
+-void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
++static void ap_free_sta_common(struct hostapd_data *hapd, struct sta_info *sta,
++			       bool drv_remove)
+ {
+ #ifndef CONFIG_NO_VLAN
+ 	struct hostapd_data *vlan_bss = hapd;
+@@ -420,10 +434,14 @@ void ap_free_sta(struct hostapd_data *ha
+ 	accounting_sta_stop(hapd, sta);
+ 
+ 	/* just in case */
+-	ap_sta_set_authorized(hapd, sta, 0);
+-	hostapd_set_sta_flags(hapd, sta);
++	if (drv_remove) {
++		ap_sta_set_authorized(hapd, sta, 0);
++		hostapd_set_sta_flags(hapd, sta);
++	} else {
++		ap_sta_set_authorized_flag(hapd, sta, 0);
++	}
+ 
+-	if (sta->wds_vlan) {
++	if (drv_remove && sta->wds_vlan) {
+ #ifdef CONFIG_IEEE80211BE
+ 		if (ap_sta_is_mld(hapd, sta)) {
+ 			struct hostapd_data *phapd;
+@@ -447,14 +465,16 @@ void ap_free_sta(struct hostapd_data *ha
+ 			hostapd_set_wds_sta(hapd, NULL, sta->addr, sta->aid, 0);
+ 	}
+ 
+-	if (sta->ipaddr)
+-		hostapd_drv_br_delete_ip_neigh(hapd, 4, (u8 *) &sta->ipaddr);
+-	ap_sta_ip6addr_del(hapd, sta);
++	if (drv_remove) {
++		if (sta->ipaddr)
++			hostapd_drv_br_delete_ip_neigh(hapd, 4, (u8 *) &sta->ipaddr);
++		ap_sta_ip6addr_del(hapd, sta);
+ 
+-	if (!hapd->iface->driver_ap_teardown &&
+-	    !(sta->flags & WLAN_STA_PREAUTH)) {
+-		__ap_free_sta(hapd, sta);
+-		sta->added_unassoc = 0;
++		if (!hapd->iface->driver_ap_teardown &&
++		    !(sta->flags & WLAN_STA_PREAUTH)) {
++			__ap_free_sta(hapd, sta);
++			sta->added_unassoc = 0;
++		}
+ 	}
+ 
+ 	ap_sta_hash_del(hapd, sta);
+@@ -599,7 +619,7 @@ void ap_free_sta(struct hostapd_data *ha
+ 		 * Need to remove the STA entry before potentially removing the
+ 		 * VLAN.
+ 		 */
+-		if (hapd->iface->driver_ap_teardown &&
++		if (drv_remove && hapd->iface->driver_ap_teardown &&
+ 		    !(sta->flags & WLAN_STA_PREAUTH)) {
+ 			hostapd_drv_sta_remove(hapd, sta->addr);
+ 			sta->added_unassoc = 0;
+@@ -716,6 +736,18 @@ void ap_free_sta(struct hostapd_data *ha
+ }
+ 
+ 
++void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	ap_free_sta_common(hapd, sta, true);
++}
++
++
++void ap_free_sta_no_drv(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	ap_free_sta_common(hapd, sta, false);
++}
++
++
+ void hostapd_free_stas(struct hostapd_data *hapd)
+ {
+ 	struct sta_info *sta, *prev;
+@@ -1872,18 +1904,21 @@ int ap_sta_bind_vlan(struct hostapd_data
+ 	if (ret)
+ 		return ret;
+ #ifdef CONFIG_IEEE80211BE
+-	for (i = 0; interfaces && i < interfaces->count; i++) {
+-		struct sta_info *tmp_sta;
+-		struct hostapd_data *tmp_hapd = interfaces->iface[i]->bss[0];
++	if (ap_sta_is_mld(hapd, sta)) {
++		for (i = 0; interfaces && i < interfaces->count; i++) {
++			struct sta_info *tmp_sta;
++			struct hostapd_data *tmp_hapd = interfaces->iface[i]->bss[0];
+ 
+-		if (!tmp_hapd->conf->mld_ap ||
+-		    hapd == tmp_hapd ||
+-		    !hostapd_is_ml_partner(hapd, tmp_hapd))
+-			continue;
++			if (!tmp_hapd->conf->mld_ap ||
++			    hapd == tmp_hapd ||
++			    !hostapd_is_ml_partner(hapd, tmp_hapd))
++				continue;
+ 
+-		tmp_sta = ap_get_sta(tmp_hapd, sta->addr);
+-		if (tmp_sta)
+-			ap_sta_bind_vlan_helper(tmp_hapd, tmp_sta, true);
++			tmp_sta = ap_get_sta(tmp_hapd, sta->addr);
++			if (tmp_sta && ap_sta_is_mld(tmp_hapd, tmp_sta) &&
++			    tmp_sta->mld_assoc_link_id == sta->mld_assoc_link_id)
++				ap_sta_bind_vlan_helper(tmp_hapd, tmp_sta, true);
++		}
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+--- a/src/ap/sta_info.h	2026-11-24 23:38:44.204697464 -0500
++++ b/src/ap/sta_info.h	2026-11-24 23:38:44.251767767 -0500
+@@ -450,6 +450,7 @@ struct sta_info * ap_get_sta_p2p(struct
+ void ap_sta_hash_add(struct hostapd_data *hapd, struct sta_info *sta);
+ void ap_sta_clear_sae_pt(struct sta_info *sta);
+ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta);
++void ap_free_sta_no_drv(struct hostapd_data *hapd, struct sta_info *sta);
+ void ap_free_sta_all_links(struct hostapd_data *hapd, struct sta_info *sta);
+ void ap_sta_ip6addr_del(struct hostapd_data *hapd, struct sta_info *sta);
+ void hostapd_free_stas(struct hostapd_data *hapd);
+--- a/src/ap/utils.c	2026-11-24 23:38:44.204898003 -0500
++++ b/src/ap/utils.c	2026-11-24 23:38:44.252282113 -0500
+@@ -77,6 +77,14 @@ static int prune_associations(struct hos
+ 		if (data->mld_assoc_link_id >= 0 &&
+ 		    osta->mld_assoc_link_id == data->mld_assoc_link_id)
+ 			continue;
++
++		if (hostapd_is_ml_partner(data->hapd, ohapd)) {
++			wpa_printf(MSG_INFO,
++				   "%s: Prune stale MLD partner association for " MACSTR,
++				   ohapd->conf->iface, MAC2STR(osta->addr));
++			ap_free_sta_no_drv(ohapd, osta);
++			continue;
++		}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 		wpa_printf(MSG_INFO, "%s: Prune association for " MACSTR,

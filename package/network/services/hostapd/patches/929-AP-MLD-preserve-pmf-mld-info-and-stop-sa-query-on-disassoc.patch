@@ -1,0 +1,48 @@
+From: OpenWrt local fix <dev@openwrt.org>
+Subject: [PATCH] AP MLD: preserve PMF sta->mld_info in handle_auth and stop SA Query on disassoc
+
+1) In handle_auth(), an initial Authentication frame (auth_transaction == 1)
+from an already-authorized PMF STA intentionally skips ap_sta_free_wpa_sm()
+and ap_sta_re_add() so an unprotected Authentication frame cannot tear down
+an active PMF association. Previously, sta->mld_info was still wiped right
+above that check whenever !sta->added_unassoc || link_addr_changed, corrupting
+MLD state (and breaking ap_sta_is_mld() / SA Query / MLD disconnect cleanup)
+while sta->wpa_sm and the driver peer remained active.
+
+Guard the sta->mld_info reset with the same
+(!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta)) condition.
+
+2) In hostapd_disassoc_sta(), stop any active SA Query timer before calling
+hostapd_drv_sta_remove(hapd, sta->addr) so pending SA Query retries do not
+continue firing against a removed driver STA (-ENOLINK).
+
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -4752,7 +4752,8 @@
+ 	}
+ 
+ 	if ((!sta->added_unassoc || link_addr_changed) &&
+-	    auth_transaction == 1) {
++	    auth_transaction == 1 &&
++	    (!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta))) {
+ 		ap_sta_free_sta_profile(&sta->mld_info);
+ 		os_memset(&sta->mld_info, 0, sizeof(sta->mld_info));
+ 
+@@ -4774,8 +4775,7 @@
+ 				  hapd->own_addr, ETH_ALEN);
+ 		}
+ 
+-		if (!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta))
+-			ap_sta_free_wpa_sm(hapd, sta);
++		ap_sta_free_wpa_sm(hapd, sta);
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+@@ -8231,6 +8231,7 @@
+ 	if (sta->ipaddr)
+ 		hostapd_drv_br_delete_ip_neigh(hapd, 4, (u8 *) &sta->ipaddr);
+ 	ap_sta_ip6addr_del(hapd, sta);
++	ap_sta_stop_sa_query(hapd, sta);
+ 	hostapd_drv_sta_remove(hapd, sta->addr);
+ 	sta->added_unassoc = 0;
+ 
