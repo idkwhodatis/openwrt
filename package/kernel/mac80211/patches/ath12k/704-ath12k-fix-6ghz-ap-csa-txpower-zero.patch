@@ -1,0 +1,25 @@
+From: OpenWrt local fix <dev@openwrt.org>
+Subject: [PATCH] wifi: ath12k: do not treat cached AP reg_tpc_info as STA TPE
+
+ath12k_mac_fill_reg_tpc_info() stores reg_tpc_info->num_pwr_levels when
+computing regulatory TPC limits during vdev start. On a subsequent AP
+vdev_restart (such as a 6 GHz channel switch / CSA), checking
+arvif->reg_tpc_info.num_pwr_levels without verifying WMI_VDEV_TYPE_STA
+falsely treats the AP vif as having received a STA TPE IE and clamps all
+subchannel TX powers against the zero-initialized reg_tpc_info->tpe[]
+array, driving 6 GHz AP TX power to 0 dBm.
+
+Guard the TPE branch with ahvif->vdev_type == WMI_VDEV_TYPE_STA.
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -12053,7 +12053,8 @@
+ 	start_freq = ath12k_mac_get_6ghz_start_frequency(&ctx->def);
+ 	pwr_reduction = bss_conf->pwr_reduction;
+ 
+-	if (arvif->reg_tpc_info.num_pwr_levels) {
++	if (ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
++	    arvif->reg_tpc_info.num_pwr_levels) {
+ 		is_tpe_present = true;
+ 		num_pwr_levels = arvif->reg_tpc_info.num_pwr_levels;
+ 	} else {

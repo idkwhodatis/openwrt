@@ -1,0 +1,51 @@
+From: OpenWrt local fix <dev@openwrt.org>
+Subject: [PATCH] wifi: ath12k: fix encrypted EAPOL TX in ETH encap offload mode
+
+In Ethernet encapsulation offload mode (IEEE80211_OFFLOAD_ENCAP_ENABLED),
+mac80211 submits EAPOL (ETH_P_PAE) frames in Native Wi-Fi (802.11) format.
+Previously, ath12k_wifi7_dp_tx() unconditionally set is_diff_encap = true for
+all ETH_P_PAE frames, forcing RAW encap + HAL_ENCRYPT_TYPE_OPEN + TO_FW and
+HTT metadata ENCRYPT_TYPE = 0 (NO_ENCRYPT).
+
+For encrypted EAPOL frames (such as 24-hour GTK Group Key Rekey M1/M2 or PTK
+rekey), mac80211 marks IEEE80211_FCTL_PROTECTED and provides hw_key
+(ATH12K_SKB_CIPHER_SET) without IV/MIC, expecting hardware encryption.
+Forcing is_diff_encap on those frames stripped hardware encryption and
+transmitted unencrypted payload with the Protected bit set, causing GTK
+handshakes to fail.
+
+Leave encrypted EAPOL frames on the Native Wi-Fi HW-encrypt path (strip QoS
+control via ath12k_dp_tx_encap_nwifi() with msdu_ext_desc = true, matching
+other HW-encrypted NATIVE_WIFI frames in ETH encap mode), while keeping
+unencrypted EAPOL on the is_diff_encap FW/NO_ENCRYPT path.
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -211,8 +211,18 @@
+ 	case HAL_TCL_ENCAP_TYPE_NATIVE_WIFI:
+ 		is_null_frame = ieee80211_is_nullfunc(hdr->frame_control);
+ 		if (ahvif->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
+-			if (skb->protocol == cpu_to_be16(ETH_P_PAE) || is_null_frame)
++			bool is_hw_enc_eapol =
++				skb->protocol == cpu_to_be16(ETH_P_PAE) &&
++				(skb_cb->flags & ATH12K_SKB_CIPHER_SET) &&
++				ieee80211_has_protected(hdr->frame_control);
++
++			if ((skb->protocol == cpu_to_be16(ETH_P_PAE) &&
++			     !is_hw_enc_eapol) || is_null_frame) {
+ 				is_diff_encap = true;
++			} else if (skb_cb->flags & ATH12K_SKB_CIPHER_SET) {
++				ath12k_dp_tx_encap_nwifi(skb);
++				hdr = (void *)skb->data;
++			}
+ 
+ 			/* Firmware expects msdu ext descriptor for nwifi/raw packets
+ 			 * received in ETH mode. Without this, observed tx fail for
+@@ -221,6 +231,7 @@
+ 			msdu_ext_desc = true;
+ 		} else {
+ 			ath12k_dp_tx_encap_nwifi(skb);
++			hdr = (void *)skb->data;
+ 		}
+ 		break;
+ 	case HAL_TCL_ENCAP_TYPE_RAW:
