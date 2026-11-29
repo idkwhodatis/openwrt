@@ -1,0 +1,42 @@
+From: OpenWrt local fix <dev@openwrt.org>
+Subject: [PATCH] wifi: ath12k: disable EMLSR/EMLMR without set_eml_op_mode
+
+ath12k exposes firmware EMLSR capabilities to mac80211/hostapd and sets
+ATH12K_WMI_FLAG_MLO_EMLSR_SUPPORT in WMI_PEER_ASSOC_CMDID, but does not
+implement ieee80211_ops::set_eml_op_mode. As a result, mac80211 fails
+drv_set_eml_op_mode() with -EOPNOTSUPP and silently drops every client
+EML Operating Mode Notification without responding or updating firmware,
+causing MU-RTS ICF storms across links.
+
+Mask out IEEE80211_EML_CAP_EMLSR_SUPP and IEEE80211_EML_CAP_EMLMR_SUPPORT
+both in wiphy extended capabilities and peer assoc MLO parameters until
+runtime EML operating mode updates are implemented.
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -3573,7 +3573,9 @@
+ 				 (ahsta->ml_peer_id & ~ATH12K_PEER_ML_ID_VALID) : 0;
+ 	ml->ieee_link_id = arsta->link_id;
+ 	ml->num_partner_links = 0;
+-	ml->eml_cap = sta->eml_cap;
++	/* Do not enable firmware EMLSR without ops->set_eml_op_mode support */
++	ml->eml_cap = sta->eml_cap & ~(IEEE80211_EML_CAP_EMLSR_SUPP |
++				       IEEE80211_EML_CAP_EMLMR_SUPPORT);
+ 	links = ahsta->links_map;
+ 
+ 	rcu_read_lock();
+@@ -14932,7 +14934,13 @@
+ 	 * WMI_SERVICE_READY_EXT2_EVENT if single_chip_mlo_supp is set.
+ 	 */
+ 	if (ab->ag->mlo_capable) {
+-		ath12k_iftypes_ext_capa[2].eml_capabilities = cap->eml_cap;
++		/* ath12k does not implement ops->set_eml_op_mode, so mac80211
++		 * drops client EML Operating Mode Notifications with -EOPNOTSUPP.
++		 * Do not advertise EMLSR/EMLMR until runtime updates are handled.
++		 */
++		ath12k_iftypes_ext_capa[2].eml_capabilities =
++			cap->eml_cap & ~(IEEE80211_EML_CAP_EMLSR_SUPP |
++					 IEEE80211_EML_CAP_EMLMR_SUPPORT);
+ 		ath12k_iftypes_ext_capa[2].mld_capa_and_ops = cap->mld_cap;
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
+ 
