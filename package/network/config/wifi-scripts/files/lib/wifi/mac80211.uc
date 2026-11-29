@@ -57,7 +57,9 @@ for (let phy_name, phy in wlan) {
 	if (!info || !length(info.bands))
 		continue;
 
-	let radios = length(info.radios) > 0 ? info.radios : [{ bands: info.bands }];
+	let radios = length(info.radios) > 0 ? [ ...info.radios ] : [{ bands: info.bands }];
+	if (length(radios) > 1)
+		sort(radios, (a, b) => (a.freq_ranges?.[0]?.[0] ?? 0) - (b.freq_ranges?.[0]?.[0] ?? 0));
 	for (let radio in radios) {
 		while (config[`radio${idx}`])
 			idx++;
