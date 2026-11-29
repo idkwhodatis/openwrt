@@ -61,6 +61,23 @@ function supplicant_update_mlo()
 	wpad_update_mlo("wpa_supplicant", "sta");
 }
 
+function mlo_has_missing(mode)
+{
+	for (let ifname, data in wireless.mlo)
+		if (!data.phy && (!mode || data.mode == mode))
+			return true;
+
+	return false;
+}
+
+function mlo_retry_missing()
+{
+	if (mlo_has_missing("ap"))
+		hostapd_update_mlo();
+	if (mlo_has_missing("sta"))
+		supplicant_update_mlo();
+}
+
 // the security mode of a link depends on the bands of the other links
 function mlo_bands(radio_config)
 {
@@ -617,7 +634,11 @@ const ubus_obj = {
 			if (!dev)
 				return ubus.STATUS_NOT_FOUND;
 
-			return dev.notify(req);
+			let ret = dev.notify(req);
+			if (ret == 0 && req.args.command == 1 && !req.args.interface && req.args.data?.phy)
+				mlo_retry_missing();
+
+			return ret;
 		}
 	},
 	get_validate: {
@@ -736,7 +757,11 @@ function wifi_reset()
 }
 
 wifi_reset();
-wdev.round_start_set(supplicant_update_mlo);
+wdev.round_start_set(() => {
+	if (mlo_has_missing("ap"))
+		hostapd_update_mlo();
+	supplicant_update_mlo();
+});
 
 wireless.obj = ubus.publish("network.wireless", ubus_obj);
 wireless.listener = ubus.listener("ubus.object.add", (event, msg) => {

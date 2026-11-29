@@ -17,7 +17,7 @@ function phy_index(phy) {
 
 function phy_path_match(phy, path) {
 	let phy_path = realpath(phy_filename(phy, "device"));
-	return substr(phy_path, -length(path)) == path;
+	return phy_path && substr(phy_path, -length(path)) == path;
 }
 
 function phy_paths(path) {
@@ -133,8 +133,10 @@ function find_phy_by_name(phys, name, rename) {
 	if (index(phys, name) >= 0)
 		return name;
 
-	if (!rename_phy_by_name(phys, name, rename))
-		return;
+	if (!rename_phy_by_name(phys, name, rename)) {
+		let cur = lsdir("/sys/class/ieee80211") ?? [];
+		return index(cur, name) < 0 ? null : name;
+	}
 
 	if (!rename)
 		return name;
